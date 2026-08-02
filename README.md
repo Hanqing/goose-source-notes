@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 🌐 **Web 在线版** | [GitHub Pages](./site/index.html)（仓库 Pages 启用后为在线地址） | 顺着章节和图阅读 |
 | 📥 **Markdown 原稿** | [`docs/`](./docs/) | 对照源码、复制到 AI 或 Docmost |
-| 🗂️ **Docmost 导入包** | [`docmost-import/`](./docmost-import/) | 在 Docmost 中建立 Space 与嵌套页面 |
+| 🗂️ **Docmost 导入包** | [`goose-docmost-import.zip`](./goose-docmost-import.zip) · [`docmost-import/`](./docmost-import/) | 在 Docmost 中批量导入页面 |
 
 ## 章节地图
 
