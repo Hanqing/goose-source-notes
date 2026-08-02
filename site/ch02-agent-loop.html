@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 2 章 · Agent Loop——goose 的心跳 · goose 源码拆解</title><meta name="description" content="goose 1.45.0 源码架构拆解">
+<link rel="stylesheet" href="style.css"><script type="module">import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs'; mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+</head><body><header class="top"><a class="brand" href="index.html">goose<span>/</span>source-notes</a><a class="upstream" href="https://github.com/aaif-goose/goose">upstream ↗</a></header>
+<div class="shell"><aside><div class="eyebrow">RUNTIME FIELD GUIDE</div><h2>章节目录</h2><nav><a href="ch01-architecture.html"><span>01</span>从 Cargo workspace 到 goose Runtime</a><a aria-current="page" href="ch02-agent-loop.html"><span>02</span>Agent Loop——goose 的心跳</a><a href="ch03-providers.html"><span>03</span>Provider 与模型</a><a href="ch04-messages-sessions.html"><span>04</span>消息、可见性与会话</a><a href="ch05-mcp-tools.html"><span>05</span>MCP 与工具系统</a><a href="ch06-security.html"><span>06</span>权限与安全</a><a href="ch07-context.html"><span>07</span>上下文工程</a><a href="ch08-recipes-skills.html"><span>08</span>Recipe、Skill 与 Scheduler</a><a href="ch09-surfaces.html"><span>09</span>ACP、SDK、CLI 与 Desktop</a><a href="ch10-operations.html"><span>10</span>配置、观测与测试</a></nav><a class="download" href="../docs/">Markdown 原稿 →</a></aside><main><div class="crumb">goose · version 1.45.0 · Rust 1.94.1</div><h1>第 2 章：Agent Loop——goose 的心跳</h1>
+<h2>2.1 是什么：一个“流式回复 + 工具回合”的状态机</h2>
+<p>goose 的 Agent Loop 不是简单的 <code>while model.has_tool_call()</code>。它还要处理：用户 slash command、自动压缩、流式 delta、工具审批、前端工具、MCP 通知、取消、重试、goal/grind、recipe retry、stop hook 和空响应恢复。因此 <code>Agent::reply</code> 返回的是 <code>BoxStream&lt;Result&lt;AgentEvent&gt;&gt;</code>，而不是一个最终字符串。</p>
+<pre class="mermaid">stateDiagram-v2
+  [*] --&gt; Prepare
+  Prepare --&gt; Command: slash command
+  Command --&gt; [*]: 只修改历史 / 立即返回
+  Prepare --&gt; Compact: 超过 context threshold
+  Compact --&gt; Prepare
+  Prepare --&gt; Model
+  Model --&gt; Emit: 文本 / thinking delta
+  Model --&gt; Inspect: tool request
+  Inspect --&gt; Approve: 需要确认
+  Inspect --&gt; Dispatch: 可直接执行
+  Approve --&gt; Dispatch: Allow
+  Approve --&gt; Model: Deny / tool response
+  Dispatch --&gt; ToolEvents: result / notification / action-required
+  ToolEvents --&gt; Model: 继续当前 loop
+  Model --&gt; Stop: 没有 tool call
+  Stop --&gt; Model: goal / grind / retry / steer 未完成
+  Stop --&gt; Compact: recovery compact
+  Stop --&gt; [*]: stop hook 允许退出</pre>
+<h2>2.2 源码怎么做：三层函数把准备、编排和循环分开</h2>
+<h3><code>reply</code>：唯一的事件身份边界</h3>
+<p><code>Agent::reply</code> 调用 <code>reply_impl</code>，再通过 <code>ensure_message_event_id</code> 为同一个逻辑消息的多个事件补齐一致 ID。这一层很关键：CLI、桌面端、ACP 都可以把文本 delta 合并，而不需要重新猜测哪个事件属于哪条消息。</p>
+<h3><code>reply_impl</code>：回合前的卫生处理</h3>
+<p>它先为用户消息补 ID，处理 <code>ActionRequired</code> 的 elicitation response，然后读取 session。接着按顺序处理：</p>
+<ol>
+<li>不可见输入直接入库但不启动 Agent。</li>
+<li>首轮触发 <code>SessionStart</code> hook；用户 prompt 触发 <code>UserPromptSubmit</code> hook。</li>
+<li>运行 slash command；其中 goal/grind 命令会写入可见确认，再注入 agent-only kickoff，让 Agent 立刻开始工作。</li>
+<li>调用 <code>check_if_compaction_needed</code>，必要时先完成压缩并发出 <code>HistoryReplaced</code>。</li>
+<li>进入 <code>reply_internal</code>。</li>
+</ol>
+<h3><code>reply_internal</code>：真正的循环</h3>
+<p>它先通过 <code>prepare_reply_context</code> 拿到 conversation、tools、toolshim tools、system prompt、model config。循环体中维护 <code>turns_taken</code>、<code>max_turns</code>、压缩次数、空回合重试、待处理 steer、stop-hook 连续阻断次数等状态。</p>
+<p>模型输出被拆成两条路径：</p>
+<ul>
+<li>文本和 thinking：立即以 <code>AgentEvent::Message</code> 产出，并在同一 message ID 下合并。</li>
+<li>工具请求：写入 assistant tool request，按前端工具和剩余工具分类，再进入 inspection/permission/dispatch。</li>
+</ul>
+<p>工具执行通过 <code>tool_stream</code> 把三个来源合并成一个流：MCP server notification、action-required 消息、最终工具结果。这样“工具正在发进度”和“工具最终返回”可以被同一个回合消费。</p>
+<h2>2.3 为什么这样做：不把“停止”当成单一条件</h2>
+<p>最有价值的设计是退出逻辑。没有工具调用并不等于马上结束：</p>
+<ul>
+<li>final output tool 没调用时，会注入 continuation message。</li>
+<li>goal/grind 存在时，会注入 agent-only nudge。</li>
+<li>recipe 有 retry config 时，交给 <code>RetryManager</code> 判断是否重试。</li>
+<li>空 assistant response 会有限次数重试，避免 provider 静默导致 UI 无响应。</li>
+<li>stop hook 可以拒绝结束，并把拒绝原因重新注入上下文；同时有 block cap 防止无限循环。</li>
+</ul>
+<p>这是一种“显式状态 + 可观测事件”的 runtime 思路：每个继续条件都变成历史中的消息或事件，后续 provider 看到的是一个可解释的上下文，而不是藏在宿主里的魔法状态。</p>
+<h2>2.4 一次工具回合的伪代码</h2>
+<pre><code class="language-rust">loop {
+    response = provider.stream(system, visible_history, tools).await?;
+    emit_text_and_thinking(response.deltas);
+
+    if response.has_tool_requests() {
+        inspections = inspect_tools(requests, history);
+        approved = route_permissions(inspections);
+        results = dispatch(approved).await;
+        persist(requests, results);
+        continue;
+    }
+
+    if needs_goal_retry_or_recipe_retry_or_compaction() {
+        inject_continuation();
+        continue;
+    }
+    break_if_stop_hook_allows();
+}</code></pre>
+<h2>源码定位</h2>
+<ul>
+<li><code>crates/goose/src/agents/agent.rs</code>：<code>reply</code>、<code>reply_impl</code>、<code>reply_internal</code>、<code>tool_stream</code>。</li>
+<li><code>crates/goose/src/agents/tool_execution.rs</code>：审批工具、前端工具、工具流。</li>
+<li><code>crates/goose/src/agents/retry.rs</code>：recipe retry 的判定。</li>
+<li><code>crates/goose/src/hooks/mod.rs</code>：session/user/stop hook。</li>
+</ul><footer><a href="index.html">← 返回总览</a><a href="https://github.com/aaif-goose/goose">查看上游源码 ↗</a></footer></main></div></body></html>

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 9 章 · ACP、SDK、CLI 与 Desktop · goose 源码拆解</title><meta name="description" content="goose 1.45.0 源码架构拆解">
+<link rel="stylesheet" href="style.css"><script type="module">import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs'; mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+</head><body><header class="top"><a class="brand" href="index.html">goose<span>/</span>source-notes</a><a class="upstream" href="https://github.com/aaif-goose/goose">upstream ↗</a></header>
+<div class="shell"><aside><div class="eyebrow">RUNTIME FIELD GUIDE</div><h2>章节目录</h2><nav><a href="ch01-architecture.html"><span>01</span>从 Cargo workspace 到 goose Runtime</a><a href="ch02-agent-loop.html"><span>02</span>Agent Loop——goose 的心跳</a><a href="ch03-providers.html"><span>03</span>Provider 与模型</a><a href="ch04-messages-sessions.html"><span>04</span>消息、可见性与会话</a><a href="ch05-mcp-tools.html"><span>05</span>MCP 与工具系统</a><a href="ch06-security.html"><span>06</span>权限与安全</a><a href="ch07-context.html"><span>07</span>上下文工程</a><a href="ch08-recipes-skills.html"><span>08</span>Recipe、Skill 与 Scheduler</a><a aria-current="page" href="ch09-surfaces.html"><span>09</span>ACP、SDK、CLI 与 Desktop</a><a href="ch10-operations.html"><span>10</span>配置、观测与测试</a></nav><a class="download" href="../docs/">Markdown 原稿 →</a></aside><main><div class="crumb">goose · version 1.45.0 · Rust 1.94.1</div><h1>第 9 章：ACP、SDK、CLI 与 Desktop——同一个核心的不同外观</h1>
+<h2>9.1 是什么：产品表面通过协议消费 Agent</h2>
+<p>goose 至少有四种运行入口：终端 CLI、桌面 app、ACP server/API、SDK/外部客户端。它们共享 <code>crates/goose</code> 的 Agent，但在输入、权限、事件和生命周期上扮演不同宿主。</p>
+<pre class="mermaid">flowchart TB
+  Core[goose::Agent + SessionManager]
+  CLI[goose-cli\nClap + TUI + terminal session]
+  Desktop[ui/desktop\nReact + Electron + ACP websocket]
+  ACP[crates/goose/src/acp\nACP server / filesystem / tools]
+  SDK[goose-sdk\nUniffi / language bindings]
+  Gateway[gateway\nTelegram / pairing / remote entry]
+  Core --&gt; CLI
+  Core --&gt; Desktop
+  Core --&gt; ACP
+  Core --&gt; SDK
+  Core --&gt; Gateway</pre>
+<h2>9.2 源码怎么做：ACP 是一个协议适配层</h2>
+<p><code>acp/</code> 包含 server、server factory、provider、filesystem、response builder、tool call notifier 和 MCP app proxy。它把 AgentEvent 和 custom notification/request 转成 ACP wire shape，同时把客户端的文件、权限、prompt 和工具结果送回 Agent。</p>
+<p>当一个工具需要用户确认时，runtime 产生 <code>ActionRequired</code>；桌面端通过 <code>permissionRequests.ts</code> 显示对话框，用户的选择再经过 ACP/custom request 回到 <code>Agent::handle_confirmation</code>。当工具由前端执行时，runtime 只发 <code>FrontendToolRequest</code>，桌面端执行后通过 <code>tool_result_tx</code> 返回对应 id 的结果。</p>
+<p><code>goose-sdk-types</code> 不是 UI 类型的复制品，而是跨语言的稳定 DTO：session update、usage、status message、recipe、schedule、extension、apps、prompt、diagnostics 等请求/通知都在这里定义。<code>goose-sdk</code> 提供 Rust SDK 和可选 Uniffi bindings，说明 runtime 的目标不仅是“内部 CLI”。</p>
+<h2>9.3 CLI：薄宿主 + 丰富终端体验</h2>
+<p><code>goose-cli/src/commands/</code> 覆盖 configure、doctor、gateway、info、plugin、project、recipe、review、schedule、session、skills、term、tui、update。<code>session/</code> 负责输入编辑、paste、streaming buffer、thinking 和工具执行展示。它不实现 Agent Loop，而是订阅事件并把事件渲染成终端体验。</p>
+<h2>9.4 Desktop：协议驱动的本地产品</h2>
+<p><code>ui/desktop/src/acp/</code> 里有 connection、chat session controller/store、notifications、permissions、providers、recipe、schedules、session extensions 等模块；<code>components/</code> 负责聊天、工具确认、消息列表、session header 和设置。桌面端的优势是可以把复杂的 action-required、MCP App resource、文件拖拽、dictation 和本地更新做成 UI，而 runtime 仍保持平台无关。</p>
+<h2>9.5 Gateway 与远程入口</h2>
+<p><code>gateway/</code> 的 handler、manager、pairing、telegram 和 format 模块把消息渠道接入 session。它们应被理解为“另一个宿主”，而不是一套新的 Agent：收到远程消息后仍要创建/恢复 session、选择 provider、执行工具并记录 usage。</p>
+<h2>9.6 为什么这样做：把 UI 变化隔离在协议边界</h2>
+<p>如果桌面端直接依赖 Agent 内部锁和私有状态，产品升级会很慢；如果所有能力都压成纯文本，又会失去审批、进度、文件和结构化 recipe。ACP/custom requests 的取舍是在两者之间：核心输出一个稳定事件/请求协议，宿主可以按能力渲染，未来也能出现新的 IDE 或移动端 consumer。</p>
+<h2>源码定位</h2>
+<ul>
+<li><code>crates/goose/src/acp/</code>：ACP server、响应构建和文件能力。</li>
+<li><code>crates/goose-sdk-types/src/custom_notifications.rs</code>、<code>custom_requests.rs</code>：跨宿主 wire types。</li>
+<li><code>crates/goose-sdk/src/</code>：SDK 与 Uniffi。</li>
+<li><code>crates/goose-cli/src/commands/</code>、<code>session/</code>：CLI 宿主。</li>
+<li><code>ui/desktop/src/acp/</code>、<code>components/</code>：桌面端宿主。</li>
+<li><code>crates/goose/src/gateway/</code>：Telegram 等远程入口。</li>
+</ul><footer><a href="index.html">← 返回总览</a><a href="https://github.com/aaif-goose/goose">查看上游源码 ↗</a></footer></main></div></body></html>

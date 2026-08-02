@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 1 章 · 从 Cargo workspace 到 goose Runtime · goose 源码拆解</title><meta name="description" content="goose 1.45.0 源码架构拆解">
+<link rel="stylesheet" href="style.css"><script type="module">import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs'; mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+</head><body><header class="top"><a class="brand" href="index.html">goose<span>/</span>source-notes</a><a class="upstream" href="https://github.com/aaif-goose/goose">upstream ↗</a></header>
+<div class="shell"><aside><div class="eyebrow">RUNTIME FIELD GUIDE</div><h2>章节目录</h2><nav><a aria-current="page" href="ch01-architecture.html"><span>01</span>从 Cargo workspace 到 goose Runtime</a><a href="ch02-agent-loop.html"><span>02</span>Agent Loop——goose 的心跳</a><a href="ch03-providers.html"><span>03</span>Provider 与模型</a><a href="ch04-messages-sessions.html"><span>04</span>消息、可见性与会话</a><a href="ch05-mcp-tools.html"><span>05</span>MCP 与工具系统</a><a href="ch06-security.html"><span>06</span>权限与安全</a><a href="ch07-context.html"><span>07</span>上下文工程</a><a href="ch08-recipes-skills.html"><span>08</span>Recipe、Skill 与 Scheduler</a><a href="ch09-surfaces.html"><span>09</span>ACP、SDK、CLI 与 Desktop</a><a href="ch10-operations.html"><span>10</span>配置、观测与测试</a></nav><a class="download" href="../docs/">Markdown 原稿 →</a></aside><main><div class="crumb">goose · version 1.45.0 · Rust 1.94.1</div><h1>第 1 章：从 Cargo workspace 到 goose Runtime</h1>
+<h2>1.1 是什么：一个多宿主的 Agent 产品</h2>
+<p>workspace 当前以 <code>crates/*</code> 为主，产品表面另放在 <code>ui/</code>，文档和发布工程放在 <code>documentation/</code>。核心 crate <code>goose</code> 暴露的模块已经说明了它的职责面：<code>agents</code>、<code>providers</code>、<code>session</code>、<code>recipe</code>、<code>skills</code>、<code>permission</code>、<code>security</code>、<code>acp</code>、<code>gateway</code>、<code>scheduler</code>、<code>config</code> 等都在同一个 runtime 内。</p>
+<pre class="mermaid">graph TB
+  subgraph Runtime[goose crate：运行时核心]
+    Agent[Agent Loop]
+    Conv[Conversation]
+    Session[SessionManager]
+    Ext[ExtensionManager]
+    Sec[Permission + Security]
+    Recipe[Recipe + Skill + Scheduler]
+  end
+  subgraph Libraries[可复用库]
+    Types[goose-provider-types]
+    Providers[goose-providers]
+    MCP[goose-mcp]
+    SDK[goose-sdk / sdk-types]
+  end
+  subgraph Surfaces[产品表面]
+    CLI[goose-cli]
+    Desktop[ui/desktop]
+    ACP[ACP server / external clients]
+  end
+  Types --&gt; Providers --&gt; Runtime
+  MCP --&gt; Runtime
+  SDK --&gt; Surfaces
+  Runtime --&gt; CLI
+  Runtime --&gt; Desktop
+  Runtime --&gt; ACP</pre>
+<h2>1.2 源码怎么做：依赖方向是“向内收敛”</h2>
+<p><code>goose-provider-types</code> 放最稳定的跨 provider 类型：消息、模型配置、错误、权限、重试和格式化协议。<code>goose-providers</code> 实现 OpenAI、Anthropic、Google、Ollama、OpenAI-compatible 等协议，以及声明式 provider 定义。<code>goose</code> 在此之上组装 Agent、session、工具、安全和产品能力。<code>goose-cli</code> 只负责命令、终端交互和把 runtime 事件画出来。</p>
+<p>这种分层有两个重要效果：</p>
+<ul>
+<li>Provider 不需要知道 CLI 或桌面组件怎么渲染工具调用。</li>
+<li>宿主不需要理解每个 provider 的 SSE、OAuth 或 tool-call 细节。</li>
+</ul>
+<p>核心的编译开关也体现了“能力按 feature 注入”：<code>portable-default</code> 集合了 TLS、AWS provider、telemetry 和 OTEL；<code>local-inference</code>、<code>code-mode</code>、<code>cuda</code>、<code>vulkan</code>、<code>mlx</code> 则把重量级能力延迟到需要它的构建中。</p>
+<h2>1.3 为什么这样做：把变化最大的部分放在边界</h2>
+<p>goose 同时面对三个高变化面：模型供应商协议、外部 MCP 生态、不同宿主 UI。把它们都塞进 CLI 会造成不可维护的条件分支；把 Agent Loop 放在 CLI 里又会让桌面端和 SDK 复用困难。当前架构选择了一个更稳的中心：</p>
+<blockquote><code>Agent</code> 只处理“下一步应该发生什么”，Provider/Extension/Host 分别处理“模型怎么说、工具怎么做、结果怎么展示”。</blockquote>
+<p>这也是为什么分析 goose 时不能只看 <code>crates/goose-cli/src/session</code>：CLI 是一个 consumer，不是系统的内核。</p>
+<h2>1.4 一次请求的边界图</h2>
+<pre><code class="language-text">输入 Message
+  ↓
+Agent::reply（事件身份边界）
+  ↓
+命令解析 / session 读取 / 自动压缩
+  ↓
+prepare_reply_context（system + history + tools + model config）
+  ↓
+Provider::stream
+  ↓
+Message（文本 / thinking / tool request）
+  ↓
+ToolInspection → Permission → ExtensionManager::dispatch_tool_call
+  ↓
+ToolResponse / ActionRequired / ServerNotification
+  ↓
+写回 SQLite，决定是否进入下一 turn</code></pre>
+<p>后面的章节会逐段拆开这条链。</p>
+<h2>源码定位</h2>
+<ul>
+<li><code>crates/goose/src/lib.rs</code>：模块导出和 feature 约束。</li>
+<li>workspace <code>Cargo.toml</code>：成员、Rust 版本、共享依赖和 feature profile。</li>
+<li><code>crates/goose-cli/Cargo.toml</code>：CLI 默认启用的能力集合。</li>
+<li><code>ui/desktop/</code>：桌面端 React/Electron 产品表面。</li>
+</ul><footer><a href="index.html">← 返回总览</a><a href="https://github.com/aaif-goose/goose">查看上游源码 ↗</a></footer></main></div></body></html>

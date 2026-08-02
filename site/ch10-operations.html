@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 10 章 · 配置、观测与测试 · goose 源码拆解</title><meta name="description" content="goose 1.45.0 源码架构拆解">
+<link rel="stylesheet" href="style.css"><script type="module">import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs'; mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+</head><body><header class="top"><a class="brand" href="index.html">goose<span>/</span>source-notes</a><a class="upstream" href="https://github.com/aaif-goose/goose">upstream ↗</a></header>
+<div class="shell"><aside><div class="eyebrow">RUNTIME FIELD GUIDE</div><h2>章节目录</h2><nav><a href="ch01-architecture.html"><span>01</span>从 Cargo workspace 到 goose Runtime</a><a href="ch02-agent-loop.html"><span>02</span>Agent Loop——goose 的心跳</a><a href="ch03-providers.html"><span>03</span>Provider 与模型</a><a href="ch04-messages-sessions.html"><span>04</span>消息、可见性与会话</a><a href="ch05-mcp-tools.html"><span>05</span>MCP 与工具系统</a><a href="ch06-security.html"><span>06</span>权限与安全</a><a href="ch07-context.html"><span>07</span>上下文工程</a><a href="ch08-recipes-skills.html"><span>08</span>Recipe、Skill 与 Scheduler</a><a href="ch09-surfaces.html"><span>09</span>ACP、SDK、CLI 与 Desktop</a><a aria-current="page" href="ch10-operations.html"><span>10</span>配置、观测与测试</a></nav><a class="download" href="../docs/">Markdown 原稿 →</a></aside><main><div class="crumb">goose · version 1.45.0 · Rust 1.94.1</div><h1>第 10 章：配置、观测与测试——Runtime 的可运维完成面</h1>
+<h2>10.1 是什么：配置决定运行时形态</h2>
+<p><code>Config</code> 是全局配置入口，但配置内容分布在 providers、extensions、permissions、TLS、paths、experiments、migrations 和 declarative providers 等模块。它决定：</p>
+<ul>
+<li>数据目录、session database、keyring、日志目录；</li>
+<li>provider、model、TLS 和 OAuth；</li>
+<li>extension 连接方式、timeout、env 和可用工具；</li>
+<li>auto-compaction、max turns、tool pair summarization、telemetry；</li>
+<li>GooseMode、code-mode、local inference、gateway 和 scheduler。</li>
+</ul>
+<p>因此 goose 的启动不是“new Agent”这么简单，而是从配置恢复一个可执行 runtime。</p>
+<pre class="mermaid">flowchart LR
+  Env[环境变量 / config.yaml / keyring] --&gt; Config[Config + migrations]
+  Config --&gt; Paths[Paths + data dirs]
+  Config --&gt; Registry[ProviderRegistry]
+  Config --&gt; Ext[ExtensionManager]
+  Config --&gt; Sec[Permission + Security]
+  Agent[Agent Loop] --&gt; Trace[tracing / logs]
+  Agent --&gt; Usage[usage ledger]
+  Agent --&gt; Telemetry[PostHog / OTEL / Langfuse]
+  Agent --&gt; Diagnostics[doctor / diagnostics bundle]</pre>
+<h2>10.2 源码怎么做：观测不是“打几个 log”</h2>
+<p>Agent 使用 tracing span 记录 session id、user、host、agent type、trace input/output；Provider usage 会写入 message metadata、session aggregates 和 <code>usage_ledger</code>。可选 telemetry/OTEL 功能把指标、日志和 trace 发往外部系统，但默认 feature 可以裁剪这些依赖。</p>
+<p><code>logging.rs</code>、<code>tracing/</code>、<code>otel/</code>、<code>posthog.rs</code> 和 <code>gen_ai_telemetry.rs</code> 分别覆盖本地日志、Langfuse/观察层、OpenTelemetry 和产品事件。失败路径里保留 provider error category、security finding id、permission decision 和 compaction usage，方便把“模型失败”和“工具被阻止”区别开。</p>
+<h2>10.3 Doctor 与诊断</h2>
+<p>CLI <code>doctor</code> 和 session diagnostics 会收集系统信息、配置路径、最近日志、extension 状态、scheduled recipe 等；<code>crates/goose/src/session/diagnostics.rs</code> 还提供截断和尾部读取，避免诊断包把整份大日志或 secret 带走。诊断是用户可操作的故障入口，不只是开发者 debug。</p>
+<h2>10.4 测试策略：从纯函数到协议回放</h2>
+<p>仓库中的测试覆盖多层：</p>
+<ul>
+<li>provider formatter、canonical model、HTTP status 和 stream collect 的单元测试；</li>
+<li>Agent Loop 的 mock provider、tool confirmation、stop hook、empty response、retry 和 usage 测试；</li>
+<li>ExtensionManager 的 mock MCP client、notification、工具缓存、HTTP header 和名称恢复测试；</li>
+<li>session manager 的 SQLite schema/migration/import/export/search 测试；</li>
+<li><code>mcp_replays/</code> 保存真实 MCP 交互回放，减少对外部服务在线可用性的依赖；</li>
+<li><code>ui/desktop</code> 使用 Vitest/Playwright 类测试覆盖 chat、permissions、session 和渲染状态；</li>
+<li><code>documentation/</code> 使用 Docusaurus build、typecheck 和 docs-map tests 验证文档站点。</li>
+</ul>
+<p>这个测试布局对应 goose 的真实风险：模型协议可能变、工具协议可能变、历史数据不能丢、UI 事件不能乱序，而不是只验证一个函数返回值。</p>
+<h2>10.5 为什么这样做：运行时必须能解释自己的行为</h2>
+<p>Agent 是有副作用的系统。用户需要知道：为什么执行了工具、为什么要求批准、为什么压缩上下文、用了多少 token、为什么重试、为什么停不下来。配置、结构化事件、usage ledger、diagnostics 和 tracing 共同提供这条解释链。</p>
+<h2>10.6 阅读后的总判断</h2>
+<p>goose 最值得学习的不是某一个 provider 实现，而是几个边界的组合：</p>
+<ol>
+<li>用 <code>Provider</code> 把模型协议变化隔离。</li>
+<li>用 <code>Message</code> 的 typed content 和双可见性连接 UI、Agent、Provider、Storage。</li>
+<li>用 <code>ExtensionManager</code> 把 MCP 能力变成可缓存、可路由、可安全审查的工具集合。</li>
+<li>用 <code>SessionManager</code> 和 SQLite 把长任务、自动化和跨宿主恢复变成一等能力。</li>
+<li>用 <code>AgentEvent</code>、<code>ActionRequired</code>、custom requests/notifications 让不同产品表面共享 runtime。</li>
+</ol>
+<p>这五个边界组合起来，才构成一个可以长期演进的 native AI agent，而不是“会调用 LLM 的 CLI”。</p>
+<h2>源码定位</h2>
+<ul>
+<li><code>crates/goose/src/config/</code>、<code>model_config.rs</code>：配置、迁移、provider/extension 设置。</li>
+<li><code>crates/goose/src/logging.rs</code>、<code>tracing/</code>、<code>otel/</code>、<code>posthog.rs</code>：观测。</li>
+<li><code>crates/goose/src/session/diagnostics.rs</code>、<code>doctor.rs</code>：诊断。</li>
+<li><code>crates/goose/tests/</code>、<code>crates/goose/src/**/tests</code>、<code>mcp_replays/</code>：核心测试与协议回放。</li>
+<li><code>ui/desktop/src/**/*.test.tsx</code>、<code>playwright.config.ts</code>：桌面端验证。</li>
+</ul><footer><a href="index.html">← 返回总览</a><a href="https://github.com/aaif-goose/goose">查看上游源码 ↗</a></footer></main></div></body></html>

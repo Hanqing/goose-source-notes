@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 4 章 · 消息、可见性与会话 · goose 源码拆解</title><meta name="description" content="goose 1.45.0 源码架构拆解">
+<link rel="stylesheet" href="style.css"><script type="module">import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs'; mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+</head><body><header class="top"><a class="brand" href="index.html">goose<span>/</span>source-notes</a><a class="upstream" href="https://github.com/aaif-goose/goose">upstream ↗</a></header>
+<div class="shell"><aside><div class="eyebrow">RUNTIME FIELD GUIDE</div><h2>章节目录</h2><nav><a href="ch01-architecture.html"><span>01</span>从 Cargo workspace 到 goose Runtime</a><a href="ch02-agent-loop.html"><span>02</span>Agent Loop——goose 的心跳</a><a href="ch03-providers.html"><span>03</span>Provider 与模型</a><a aria-current="page" href="ch04-messages-sessions.html"><span>04</span>消息、可见性与会话</a><a href="ch05-mcp-tools.html"><span>05</span>MCP 与工具系统</a><a href="ch06-security.html"><span>06</span>权限与安全</a><a href="ch07-context.html"><span>07</span>上下文工程</a><a href="ch08-recipes-skills.html"><span>08</span>Recipe、Skill 与 Scheduler</a><a href="ch09-surfaces.html"><span>09</span>ACP、SDK、CLI 与 Desktop</a><a href="ch10-operations.html"><span>10</span>配置、观测与测试</a></nav><a class="download" href="../docs/">Markdown 原稿 →</a></aside><main><div class="crumb">goose · version 1.45.0 · Rust 1.94.1</div><h1>第 4 章：消息、可见性与会话——一份数据服务三类消费者</h1>
+<h2>4.1 是什么：Message 不是“聊天气泡”</h2>
+<p><code>Message</code> 由 <code>id</code>、<code>role</code>、<code>created</code>、<code>content</code> 和 <code>metadata</code> 构成。<code>MessageContentBlock</code> 可以是 text、image、tool request/response、thinking、redacted thinking、action required、frontend tool 和 system notification。它同时承载：</p>
+<ul>
+<li>Provider 需要的模型上下文；</li>
+<li>Agent Loop 需要的控制信号；</li>
+<li>UI 需要的进度、审批和工具渲染数据；</li>
+<li>SessionManager 需要的可恢复历史。</li>
+</ul>
+<p>metadata 中最重要的两个布尔值是 <code>user_visible</code> 与 <code>agent_visible</code>。这不是一个简单的“隐藏消息”开关，而是两条独立的投影。</p>
+<pre class="mermaid">flowchart TB
+  Raw[同一 Message] --&gt; UserView[user_visible_content\n给 UI]
+  Raw --&gt; AgentView[agent_visible_content\n给模型上下文]
+  Raw --&gt; Store[原始 JSON\n持久化]
+  Raw --&gt; Events[AgentEvent\n增量渲染]</pre>
+<h2>4.2 源码怎么做：双可见性 + typed content</h2>
+<p><code>Message::user_visible_content()</code> 会按 MCP annotation 和消息元数据过滤内容；<code>agent_visible_content()</code> 则生成给 Assistant audience 的投影。比如：</p>
+<ul>
+<li>工具审批可以只对用户可见；</li>
+<li>compaction summary 可以只对 Agent 可见；</li>
+<li>stop hook denial nudge 可以是 agent-only；</li>
+<li>progress/system notification 可以进入 UI，但不一定送给模型。</li>
+</ul>
+<p><code>Conversation</code> 是 <code>Vec&lt;Message&gt;</code> 的受控封装。<code>push</code> 会按 message ID 合并增量文本和 thinking；<code>fix_conversation</code> 则在发给 LLM 前运行一组卫生处理：合并 text、去掉空消息、修复 tool pair、合并连续消息、去重 signed thinking，并确保 Agent 可见消息的首尾结构合法。</p>
+<p>这解释了一个看似奇怪的事实：流式响应可以产生许多 <code>AgentEvent::Message</code>，但 session 最终只需要一组可重放、可校验的消息。</p>
+<h2>4.3 Tool request 为什么是“消息内容”，而不是外部任务对象</h2>
+<p><code>ToolRequest</code> 记录 request id、解析后的 <code>CallToolRequestParams</code>、provider metadata 和 tool meta。对应的 <code>ToolResponse</code> 保留同一 id。把二者嵌入消息有三个好处：</p>
+<ol>
+<li>Provider formatter 可以按照自己的协议把 tool pair 重建出来。</li>
+<li>Compaction 可以把工具历史作为上下文的一部分压缩。</li>
+<li>Session export/import 不需要另外理解一套任务数据库。</li>
+</ol>
+<p>对于解析失败的 tool call，Agent 仍会把合法 placeholder 写入历史，把真实解析错误放在配对的工具响应中。这样每个 provider 的正常 formatter 路径不需要分别处理“历史里有 Err”这种异常形状。</p>
+<h2>4.4 Session：消息之外的运行时快照</h2>
+<p><code>Session</code> 不只保存 conversation，还保存 working_dir、session_type、provider/model config、extension data、recipe、schedule、usage、project_id、parent_session_id 和归档信息。<code>SessionType</code> 区分 user、scheduled、sub-agent、hidden、terminal、gateway、acp 等来源。</p>
+<p>Session 的一个设计取舍是：摘要信息放在 sessions 表，完整消息另放 messages 表；读取列表时可以不加载完整 conversation，从而让会话列表和历史搜索更轻。session name 还可以由 provider 异步生成，但一旦 user_set_name 就不再覆盖。</p>
+<h2>源码定位</h2>
+<ul>
+<li><code>crates/goose-provider-types/src/conversation/message.rs</code>：消息内容、可见性、tool pair、usage。</li>
+<li><code>crates/goose-provider-types/src/conversation.rs</code>：<code>Conversation::push</code>、<code>fix_conversation</code>。</li>
+<li><code>crates/goose/src/session/session_manager.rs</code>：<code>Session</code>、<code>SessionManager</code>、SQLite schema。</li>
+<li><code>crates/goose/src/agents/agent.rs</code>：事件 ID、消息写回和 <code>HistoryReplaced</code>。</li>
+</ul><footer><a href="index.html">← 返回总览</a><a href="https://github.com/aaif-goose/goose">查看上游源码 ↗</a></footer></main></div></body></html>

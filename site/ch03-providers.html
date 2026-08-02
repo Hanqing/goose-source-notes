@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 3 章 · Provider 与模型 · goose 源码拆解</title><meta name="description" content="goose 1.45.0 源码架构拆解">
+<link rel="stylesheet" href="style.css"><script type="module">import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs'; mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+</head><body><header class="top"><a class="brand" href="index.html">goose<span>/</span>source-notes</a><a class="upstream" href="https://github.com/aaif-goose/goose">upstream ↗</a></header>
+<div class="shell"><aside><div class="eyebrow">RUNTIME FIELD GUIDE</div><h2>章节目录</h2><nav><a href="ch01-architecture.html"><span>01</span>从 Cargo workspace 到 goose Runtime</a><a href="ch02-agent-loop.html"><span>02</span>Agent Loop——goose 的心跳</a><a aria-current="page" href="ch03-providers.html"><span>03</span>Provider 与模型</a><a href="ch04-messages-sessions.html"><span>04</span>消息、可见性与会话</a><a href="ch05-mcp-tools.html"><span>05</span>MCP 与工具系统</a><a href="ch06-security.html"><span>06</span>权限与安全</a><a href="ch07-context.html"><span>07</span>上下文工程</a><a href="ch08-recipes-skills.html"><span>08</span>Recipe、Skill 与 Scheduler</a><a href="ch09-surfaces.html"><span>09</span>ACP、SDK、CLI 与 Desktop</a><a href="ch10-operations.html"><span>10</span>配置、观测与测试</a></nav><a class="download" href="../docs/">Markdown 原稿 →</a></aside><main><div class="crumb">goose · version 1.45.0 · Rust 1.94.1</div><h1>第 3 章：Provider 与模型——把供应商差异压到边界</h1>
+<h2>3.1 是什么：一个 trait、多种协议适配器</h2>
+<p><code>goose-provider-types/src/base.rs</code> 定义了跨 provider 的最小协议：</p>
+<pre><code class="language-rust">#[async_trait]
+pub trait Provider: Send + Sync {
+    fn get_name(&amp;self) -&gt; &amp;str;
+    async fn stream(
+        &amp;self,
+        model_config: &amp;ModelConfig,
+        system: &amp;str,
+        messages: &amp;[Message],
+        tools: &amp;[Tool],
+    ) -&gt; Result&lt;MessageStream, ProviderError&gt;;
+}</code></pre>
+<p><code>MessageStream</code> 的语义是“文本可以是增量，tool call 必须是完整的 <code>Message</code>”。这让上层既能低延迟渲染文本，又不必在 Agent 层重新拼装不完整的工具参数。</p>
+<h2>3.2 源码怎么做：四层注册与翻译</h2>
+<h3>第一层：统一模型配置</h3>
+<p><code>ModelConfig</code> 保存 model name、context limit、temperature、max tokens、toolshim、thinking/reasoning、request params 和 request headers。它还会规范化 thinking effort suffix，并从 canonical model registry 补齐上下文与输出上限。</p>
+<h3>第二层：Provider trait</h3>
+<p>除了 <code>stream</code>，trait 还定义 <code>complete</code>（默认收集 stream）、context limit、retry config、模型发现、canonical mapping、OAuth、credential refresh、mode update 和 permission routing。可见 goose 把“调用模型”与“配置/能力询问”放在同一个 provider contract 中，减少上层对具体实现的判断。</p>
+<h3>第三层：协议格式模块</h3>
+<p><code>goose-provider-types/src/formats/</code> 把 OpenAI chat、OpenAI Responses、Anthropic、Google、Ollama、Snowflake 等消息格式分开。<code>goose-providers</code> 的实现只需要选择正确的 request/response translator，并处理供应商特有的认证、模型发现、错误和流解析。</p>
+<h3>第四层：ProviderRegistry</h3>
+<p><code>providers/init.rs</code> 使用 <code>OnceCell&lt;RwLock&lt;ProviderRegistry&gt;&gt;</code> 延迟初始化 registry，并注册内置、preferred、declarative provider。每个 entry 携带 metadata、constructor、inventory identity、是否支持 refresh、cleanup hook 和 provider type。声明式 provider 通过 JSON 定义 endpoint、环境变量和 model 清单，不必为每个兼容服务重复写 Rust provider。</p>
+<pre class="mermaid">flowchart LR
+  Config[provider name + ModelConfig] --&gt; Registry[ProviderRegistry]
+  Registry --&gt;|constructor| Instance[Arc&lt;dyn Provider&gt;]
+  Instance --&gt;|stream| Format[provider-specific formatter]
+  Format --&gt; Wire[SSE / JSON / ACP / CLI subprocess]
+  Wire --&gt; Format
+  Format --&gt; MessageStream[MessageStream]
+  MessageStream --&gt; Agent[Agent Loop]</pre>
+<h2>3.3 为什么这样做：对齐“能力”而不是“厂商名字”</h2>
+<p>Provider metadata 不只是显示名，它还描述 config keys、OAuth flow、known models、context limit、reasoning、cache control 和 fast model。Agent 因此可以用能力判断：是否支持自己的 context、是否需要 toolshim、是否走 ActionRequired permission routing，而不是写 <code>if provider == anthropic</code>。</p>
+<p>同样值得注意的是 <code>manages_own_context()</code>：Claude Code、Gemini CLI 这类外部 Agent/CLI provider 可以声明上下文由自己管理，goose 就不会重复做 tool-pair summarization。这是“把状态源的所有权写进接口”的例子。</p>
+<h2>3.4 失败路径与边界</h2>
+<ul>
+<li>Provider 错误被分成 refusal、network、credits exhausted、generic execution 等类型，Agent 决定是终止、提示重发还是继续。</li>
+<li><code>complete</code> 由 <code>collect_stream</code> 兜底，保证没有实现同步完成接口的 provider 也能提供快路径。</li>
+<li>canonical registry 只用于能力筛选和推荐，不强迫所有未知模型都必须出现在静态表中；未知模型会保留，避免供应商新增模型后直接不可用。</li>
+<li>request headers 和 request params 分开存储：前者不进入请求 body，后者可以携带 provider-specific 参数。</li>
+</ul>
+<h2>源码定位</h2>
+<ul>
+<li><code>crates/goose-provider-types/src/base.rs</code>：<code>Provider</code>、<code>MessageStream</code>、<code>ProviderMetadata</code>。</li>
+<li><code>crates/goose-provider-types/src/model.rs</code>：<code>ModelConfig</code>。</li>
+<li><code>crates/goose-provider-types/src/formats/</code>：协议格式翻译。</li>
+<li><code>crates/goose/src/providers/init.rs</code>、<code>provider_registry.rs</code>：注册、构造和清理。</li>
+<li><code>crates/goose-providers/src/openai.rs</code>、<code>anthropic.rs</code>、<code>openai_compatible.rs</code>：具体流式实现。</li>
+</ul><footer><a href="index.html">← 返回总览</a><a href="https://github.com/aaif-goose/goose">查看上游源码 ↗</a></footer></main></div></body></html>

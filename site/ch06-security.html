@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 6 章 · 权限与安全 · goose 源码拆解</title><meta name="description" content="goose 1.45.0 源码架构拆解">
+<link rel="stylesheet" href="style.css"><script type="module">import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs'; mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+</head><body><header class="top"><a class="brand" href="index.html">goose<span>/</span>source-notes</a><a class="upstream" href="https://github.com/aaif-goose/goose">upstream ↗</a></header>
+<div class="shell"><aside><div class="eyebrow">RUNTIME FIELD GUIDE</div><h2>章节目录</h2><nav><a href="ch01-architecture.html"><span>01</span>从 Cargo workspace 到 goose Runtime</a><a href="ch02-agent-loop.html"><span>02</span>Agent Loop——goose 的心跳</a><a href="ch03-providers.html"><span>03</span>Provider 与模型</a><a href="ch04-messages-sessions.html"><span>04</span>消息、可见性与会话</a><a href="ch05-mcp-tools.html"><span>05</span>MCP 与工具系统</a><a aria-current="page" href="ch06-security.html"><span>06</span>权限与安全</a><a href="ch07-context.html"><span>07</span>上下文工程</a><a href="ch08-recipes-skills.html"><span>08</span>Recipe、Skill 与 Scheduler</a><a href="ch09-surfaces.html"><span>09</span>ACP、SDK、CLI 与 Desktop</a><a href="ch10-operations.html"><span>10</span>配置、观测与测试</a></nav><a class="download" href="../docs/">Markdown 原稿 →</a></aside><main><div class="crumb">goose · version 1.45.0 · Rust 1.94.1</div><h1>第 6 章：权限与安全——工具执行前的多道闸门</h1>
+<h2>6.1 是什么：Inspection 先于 Permission，Permission 先于 Dispatch</h2>
+<p>goose 没有把“用户点了允许”当成完整安全模型。工具请求进入 <code>ToolInspectionManager</code> 后，会按顺序运行多个 <code>ToolInspector</code>，每个 inspector 给出 <code>InspectionResult</code>：<code>Allow</code>、<code>Deny</code> 或 <code>RequireApproval</code>，外加 reason、confidence、inspector_name 和 finding_id。最终结果再与 PermissionInspector 的用户偏好合并。</p>
+<pre class="mermaid">flowchart LR
+  Request[ToolRequest] --&gt; Inspect[ToolInspectionManager]
+  Inspect --&gt; Permission[PermissionInspector\n默认/一次/永久]
+  Inspect --&gt; Injection[PromptInjectionScanner]
+  Inspect --&gt; Adversary[AdversaryInspector]
+  Inspect --&gt; Egress[EgressInspector]
+  Permission --&gt; Decision{合并决策}
+  Injection --&gt; Decision
+  Adversary --&gt; Decision
+  Egress --&gt; Decision
+  Decision --&gt;|Allow| Execute[dispatch_tool_call]
+  Decision --&gt;|RequireApproval| UI[ActionRequired → 用户]
+  Decision --&gt;|Deny| ToolError[拒绝 ToolResponse]</pre>
+<h2>6.2 源码怎么做：四类检查器</h2>
+<h3>PermissionInspector：用户偏好层</h3>
+<p>它把工具调用映射到默认、always allow、allow once、always deny、never allow 等等级，并可把工具 schema 的 annotations 应用到 provider。用户确认通过 <code>ToolConfirmationRouter</code> 回传；如果 provider 自己管理权限（<code>PermissionRouting::ActionRequired</code>），则先让 provider 处理，否则由 goose 的 router 唤醒等待中的 tool future。</p>
+<h3>PromptInjectionScanner：输入内容层</h3>
+<p>Scanner 只对 shell 类工具做重点扫描，同时扫描 command 和最近对话上下文。可以使用 pattern matcher，也可以可选接入 command/prompt classifier。工具文本和上下文 confidence 会合并，超过 <code>SECURITY_PROMPT_THRESHOLD</code> 才标记为 malicious。过大的输入如果存在未扫描尾部，会按“无法完整验证即按可疑处理”的策略抬高 confidence。</p>
+<h3>AdversaryInspector：策略审查层</h3>
+<p>它从 <code>adversary.md</code> 读取规则和需审查的工具，默认聚焦 shell。每个工具请求可以连同最近消息交给另一个 provider 做“攻击者视角”判断，得到 reason/confidence，再决定是否要求确认。规则可由工作区覆盖，适合组织级安全策略。</p>
+<h3>EgressInspector：出站数据层</h3>
+<p>它从 shell 文本中提取 URL、git remote、S3/GCS、scp/ssh、docker registry、package publish 等目的地，并识别 inbound/outbound 方向。重点不是阻止所有网络，而是把“这条命令会把什么数据送到哪里”变成可审计的安全事件。</p>
+<h2>6.3 为什么这样做：把安全判断做成可组合的负责任失败</h2>
+<p><code>ToolInspectionManager</code> 一个 inspector 失败时会记录错误并继续运行其他 inspector；这避免某个可选分类器下线导致全部工具不可用。但真实执行仍由权限结果兜底，安全扩展可以独立增加而不修改 Agent Loop。</p>
+<p>安全边界还有两条：</p>
+<ul>
+<li>Extension env 明确拒绝能改变解释器/动态链接器行为的变量。</li>
+<li>工具拒绝响应会写回会话，提示模型不要重复尝试同一个 tool；这比在宿主侧静默丢弃更可解释。</li>
+</ul>
+<h2>6.4 安全结论</h2>
+<p>goose 的安全模型是“确定性规则 + 可选 ML/LLM + 用户授权 + 审计事件”的叠加，而不是单点检测。它不声称能证明命令安全，而是尽量让风险在执行前显形、在执行后可追踪。</p>
+<h2>源码定位</h2>
+<ul>
+<li><code>crates/goose/src/tool_inspection.rs</code>：<code>ToolInspector</code>、结果合并和 manager。</li>
+<li><code>crates/goose/src/permission/permission_inspector.rs</code>、<code>permission_judge.rs</code>：权限判定。</li>
+<li><code>crates/goose/src/agents/tool_confirmation_router.rs</code>：确认等待/投递。</li>
+<li><code>crates/goose/src/security/scanner.rs</code>：注入检测。</li>
+<li><code>crates/goose/src/security/adversary_inspector.rs</code>、<code>egress_inspector.rs</code>：策略和出站审查。</li>
+</ul><footer><a href="index.html">← 返回总览</a><a href="https://github.com/aaif-goose/goose">查看上游源码 ↗</a></footer></main></div></body></html>

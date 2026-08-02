@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 5 章 · MCP 与工具系统 · goose 源码拆解</title><meta name="description" content="goose 1.45.0 源码架构拆解">
+<link rel="stylesheet" href="style.css"><script type="module">import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs'; mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+</head><body><header class="top"><a class="brand" href="index.html">goose<span>/</span>source-notes</a><a class="upstream" href="https://github.com/aaif-goose/goose">upstream ↗</a></header>
+<div class="shell"><aside><div class="eyebrow">RUNTIME FIELD GUIDE</div><h2>章节目录</h2><nav><a href="ch01-architecture.html"><span>01</span>从 Cargo workspace 到 goose Runtime</a><a href="ch02-agent-loop.html"><span>02</span>Agent Loop——goose 的心跳</a><a href="ch03-providers.html"><span>03</span>Provider 与模型</a><a href="ch04-messages-sessions.html"><span>04</span>消息、可见性与会话</a><a aria-current="page" href="ch05-mcp-tools.html"><span>05</span>MCP 与工具系统</a><a href="ch06-security.html"><span>06</span>权限与安全</a><a href="ch07-context.html"><span>07</span>上下文工程</a><a href="ch08-recipes-skills.html"><span>08</span>Recipe、Skill 与 Scheduler</a><a href="ch09-surfaces.html"><span>09</span>ACP、SDK、CLI 与 Desktop</a><a href="ch10-operations.html"><span>10</span>配置、观测与测试</a></nav><a class="download" href="../docs/">Markdown 原稿 →</a></aside><main><div class="crumb">goose · version 1.45.0 · Rust 1.94.1</div><h1>第 5 章：MCP 与工具系统——从配置到可执行能力</h1>
+<h2>5.1 是什么：Extension 是能力容器</h2>
+<p>goose 把外部能力抽象为 extension，而不是把每个工具直接塞进 Agent。<code>ExtensionConfig</code> 支持 stdio、streamable HTTP、builtin、platform、frontend、inline Python 等类型；ExtensionManager 负责连接、初始化、发现 tools/resources/prompts、缓存工具清单以及 dispatch。</p>
+<pre class="mermaid">flowchart LR
+  Config[ExtensionConfig] --&gt; Manager[ExtensionManager]
+  Manager --&gt; Stdio[Tokio child process]
+  Manager --&gt; HTTP[Streamable HTTP / UDS]
+  Manager --&gt; Builtin[bundled goose-mcp]
+  Manager --&gt; Platform[goose process 内的平台扩展]
+  Manager --&gt; Frontend[由桌面端执行的 frontend tool]
+  Stdio --&gt; Client[McpClientTrait]
+  HTTP --&gt; Client
+  Builtin --&gt; Client
+  Client --&gt; Tools[Tool / Resource / Prompt catalog]
+  Tools --&gt; Agent[Agent prompt + tool call]</pre>
+<h2>5.2 源码怎么做：四步管道</h2>
+<h3>连接</h3>
+<p><code>ExtensionManager::add_extension</code> 根据配置选择 transport：子进程 stdio、streamable HTTP 或 Unix socket。它会合并环境变量、解析命令路径、设置 timeout，并在需要时走 OAuth。外部 extension 的敏感 env key 由 keyring/config 系统补齐，且 <code>Envs</code> 明确拒绝 PATH、LD_PRELOAD、PYTHONPATH、NODE_OPTIONS、TEMP 等容易被用于劫持或持久化的变量。</p>
+<h3>发现</h3>
+<p>初始化后通过 MCP client 发现 tools、resources、prompts。工具会被加上 extension owner metadata，并按 <code>extension__tool</code> 命名空间展平；对 provider 把双下划线变成点号、<code>functions.</code> 前缀等兼容情况，manager 还有名称恢复逻辑。</p>
+<h3>缓存</h3>
+<p><code>tools_cache</code> 与 <code>tools_cache_version</code> 避免每次 turn 都重复列出工具。新增/删除/更新 extension 会使缓存失效。不同 session 可以再叠加 <code>available_tools</code> 过滤，因此“服务端提供了什么”和“当前 Agent 暴露什么”是两层概念。</p>
+<h3>dispatch</h3>
+<p><code>dispatch_tool_call</code> 先解析 owner，再把 <code>ToolCallContext</code> 传递下去。上下文包括 session id、working dir、tool request id 和通知 emitter。返回值不是单一 future，而是 <code>ToolCallResult</code>：最终 result 之外，还能携带 notification stream 和 action-required stream。</p>
+<h2>5.3 MCP App 与资源</h2>
+<p>goose 不只把 MCP 当 RPC。<code>ResourceItem</code> 把 extension resource 展平为带 URI、时间、priority、token_count 的可排序输入；MCP App attachment 则允许 tool 的 UI resource 被前端挂载。<code>goose-mcp</code> 还包含 autovisualiser、computercontroller、memory、tutorial 等内置 server，实现“产品内置能力”和“外部 MCP”使用同一协议。</p>
+<h2>5.4 为什么这样做：能力发现与安全审查可以独立演进</h2>
+<p>如果工具直接由 Agent 持有，新增 transport、OAuth、资源读取或前端代理都会污染 loop。现在 Agent 只关心工具描述和调用结果；ExtensionManager 负责连接生命周期与协议细节；ToolInspectionManager 在 dispatch 前做安全判断。这个边界还允许桌面端以 frontend extension 提供本地 UI 能力，而不要求 Agent 进程真的执行它。</p>
+<h2>5.5 从配置到调用的最小路径</h2>
+<pre><code class="language-text">config.yaml / UI
+  → ExtensionConfig
+  → add_extension
+  → MCP initialize + list_tools
+  → prefix/name + cache
+  → Provider::stream(tools)
+  → ToolRequest
+  → inspect + permission
+  → dispatch_tool_call
+  → ToolResponse + notifications</code></pre>
+<h2>源码定位</h2>
+<ul>
+<li><code>crates/goose/src/agents/extension.rs</code>：配置枚举和环境变量约束。</li>
+<li><code>crates/goose/src/agents/extension_manager.rs</code>：连接、缓存、资源、工具 dispatch。</li>
+<li><code>crates/goose/src/agents/mcp_client.rs</code>：MCP 客户端抽象。</li>
+<li><code>crates/goose-mcp/src/</code>：内置 MCP server 与可视化/电脑控制扩展。</li>
+</ul><footer><a href="index.html">← 返回总览</a><a href="https://github.com/aaif-goose/goose">查看上游源码 ↗</a></footer></main></div></body></html>
